@@ -8,14 +8,24 @@
 
 ---
 
-## 1. Governança: Líderes Técnicos de Stack + Anel de Review & Test
+## 1. Visão Geral e Balanceamento de Dificuldade
 
-### 1.1. Líderes Técnicos (Fiscalizadores de Padrão)
+| Responsável | Frente Principal | Foco Técnico | Dificuldade Estimada |
+| :--- | :--- | :--- | :--- |
+| **P1** | **Fatia Agachamento, Áudio TTS & Líder ML/Otimização** *(Revisa P3)* | Extração `YOLO11n-pose` + descarte de imagem em RAM, `SquatExpertNet` + fusão de pesos (`UnifiedBioPoseModel1`), DL de Divisão Semanal, áudio TTS (Aluno), RAG biomecânico, quantização ONNX (M1) no Ray Serve e câmera HTTPS/`<canvas>` no Frontend | Média-Alta |
+| **P2** | **Fatia Rosca Direta, Dados/Infra & Líder Backend/Deploy** *(Revisa P1)* | Middleware FastAPI anti-PII (`student_hash`), `CurlExpertNet` + `ExerciseRouterNet`, DL de Progressão/IMC, Alerta Técnico LLM (Prof.), Banco Relacional + busca RAG, VM Azure + Túnel HTTPS + Gateway Ray Serve e controles/alertas no Frontend *(+ Calendar/Tasks opcional)* | Média-Alta |
+| **P3** | **Fatia Desenv./Flexão, HITL & Líder Agêntico/Frontend** *(Revisa P2)* | Sanitização LGPD no cliente, `PressExpertNet` + *augmentation*/avaliação unificada, Agente Personal Trainer (RAG tira-dúvidas) + aprovação humana do Professor (`pending_approval` -> `approved`), tabelas de fichas, quantização ONNX (M2) + Docker/Ray Serve e chat/fila HITL no Frontend | Média-Alta |
+
+---
+
+## 2. Governança: Líderes Técnicos de Stack + Anel de Review & Test
+
+### 2.1. Líderes Técnicos (Fiscalizadores de Padrão)
 - **$P_1$ — Líder Técnico de ML & Deep Learning:** Padroniza os tensores de entrada/saída, a arquitetura modular que combina os pesos das redes treinadas em paralelo, as métricas de avaliação e o processo de redução/quantização (ONNX).
 - **$P_2$ — Líder Técnico de Backend, Privacidade, Dados & Deploy:** Padroniza a API de remoção de imagens/PII, os schemas do Banco Relacional e RAG, o encapsulamento no **Ray Serve**, o túnel HTTPS e o ambiente **Azure for Students**.
 - **$P_3$ — Líder Técnico de Frontend & Experiência Agêntica:** Padroniza os componentes visuais da **Área do Aluno** e **Área do Professor**, a geração de áudio/texto (TTS), o fluxo de aprovação do professor e o Agente Personal Trainer (RAG + integração *Google Calendar / Tasks* se sobrar tempo).
 
-### 1.2. Anel Cíclico de Review & Test (Obrigatório para todo PR)
+### 2.2. Anel Cíclico de Review & Test (Obrigatório para todo PR)
 Nenhum código entra na `main` sem passar por **Code Review + Teste Funcional** do colega designado no anel:
 
 ```mermaid
@@ -31,7 +41,7 @@ flowchart LR
 
 ---
 
-## 2. Como Funciona o Paralelismo e a Fusão dos Pesos (Deep Learning & Ray Serve)
+## 3. Como Funciona o Paralelismo e a Fusão dos Pesos (Deep Learning & Ray Serve)
 
 Para que $P_1$, $P_2$ e $P_3$ treinem redes neurais ao mesmo tempo sem depender um do outro e **combinem os pesos ao final**:
 
@@ -44,7 +54,7 @@ Para que $P_1$, $P_2$ e $P_3$ treinem redes neurais ao mesmo tempo sem depender 
 
 ---
 
-## 3. Visão por Integrante — Fatias Verticais Completas ($P_1$, $P_2$, $P_3$)
+## 4. Visão por Integrante — Fatias Verticais Completas ($P_1$, $P_2$, $P_3$)
 
 ### $P_1$ — Fatia Vertical 1 (Líder Fiscalizador de ML & Otimização)
 **Revisa e testa:** entregas de **$P_3$**
@@ -88,7 +98,7 @@ Para que $P_1$, $P_2$ e $P_3$ treinem redes neurais ao mesmo tempo sem depender 
 
 ---
 
-## 4. Matriz Consolidada por Escopo (Prova de Equilíbrio e Fusão Final)
+## 5. Matriz Consolidada por Escopo (Prova de Equilíbrio e Fusão Final)
 
 | Item do Escopo | Entrega de $P_1$ | Entrega de $P_2$ | Entrega de $P_3$ | Fusão Final & Fiscalizador |
 | :--- | :--- | :--- | :--- | :--- |
@@ -103,7 +113,7 @@ Para que $P_1$, $P_2$ e $P_3$ treinem redes neurais ao mesmo tempo sem depender 
 
 ---
 
-## 5. Cronograma de Execução até o Dia 14
+## 6. Cronograma de Execução até o Dia 14
 
 | Período | Fase | Entregas Paralelas ($P_1$, $P_2$, $P_3$) | Review & Test ($P_1 \to P_3 \to P_2 \to P_1$) |
 | :--- | :--- | :--- | :--- |
