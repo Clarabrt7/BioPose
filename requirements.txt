@@ -1,0 +1,17 @@
+# Dependencias enxutas do BioPose (compativel com Python 3.12/3.13, uv e Google Colab Pro)
+# Versoes compartilhadas com Sentinela-Cl-nica para reaproveitamento integral do cache ~/.cache/uv
+torch>=2.5.0
+numpy>=2.0.0
+scikit-learn>=1.5.0
+opencv-python-headless>=4.10.0
+pillow>=11.0.0
+ultralytics>=8.3.0
+matplotlib>=3.9.0
+gradio>=5.0.0
+pydantic>=2.10.0
+pydantic-settings>=2.7.0
+python-dotenv>=1.0.1
+httpx>=0.28.0
+fastapi>=0.115.0
+uvicorn[standard]>=0.34.0
+python-multipart>=0.0.18

@@ -221,3 +221,20 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# ==============================================================================
+# BioPose — Privacidade por Design (LGPD) & Artefatos Locais
+# Videos brutos e frames jamais devem ser versionados no repositorio publico
+# ==============================================================================
+data/raw/*
+!data/raw/.gitkeep
+data/demo_raw/*
+*.mp4
+*.avi
+*.mov
+*.mkv
+*.webm
+yolo*.pt
+!models/.gitkeep
+!data/processed/.gitkeep
+

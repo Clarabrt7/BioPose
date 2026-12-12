@@ -1,0 +1,848 @@
+"""Extração de Pose, Privacidade por Design (LGPD) e Pipeline de Dataset Sem Vazamento (P1).
+
+Responsável P1 (Matheus):
+- Extração frame a frame em memória RAM (`YOLO11n-pose` 17 keypoints COCO ou `MediaPipe Pose`
+  mapeado para COCO-17), descartando imediatamente os pixels brutos (zero persistência de imagem);
+- Normalização espacial invariante à translação (origem no centro do quadril) e à escala/distância
+  da câmera (divisão pelo comprimento do tronco);
+- Extração de features cinemáticas (coordenadas normalizadas, confianças, velocidades temporais,
+  8 ângulos articulares via arccos e 3 indicadores biomecânicos anti-roubo -> F = 96);
+- Janelamento/reamostragem temporal (T = 32 frames) e construção do dataset unificado
+  `data/processed/biopose_dataset.pt` com split Treino/Validação/Teste agrupado por
+  `subject_or_video_id` (zero vazamento de frames vizinhos entre splits).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import re
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal, Protocol
+
+import cv2
+import numpy as np
+import torch
+from torch.utils.data import Dataset
+
+# ==============================================================================
+# 1. Contrato Único de Classes (C = 6) — Alinhado entre P1, P2 e P3
+# ==============================================================================
+
+CLASS_NAMES: tuple[str, ...] = (
+    "squat_correto",
+    "squat_erro",
+    "curl_correto",
+    "curl_erro",
+    "pushup_correto",
+    "pushup_erro",
+)
+NUM_CLASSES: int = len(CLASS_NAMES)
+
+IDX_TO_LABEL: dict[int, str] = dict(enumerate(CLASS_NAMES))
+LABEL_TO_IDX: dict[str, int] = {
+    **{name: idx for idx, name in enumerate(CLASS_NAMES)},
+    # Aliases previstos na PROPOSTA_1.md (Seção 2.1) para Desenvolvimento/Flexão
+    "press_correto": 4,
+    "press_erro": 5,
+}
+
+# ==============================================================================
+# 2. Topologia Anatômica COCO-17 e Metadados de Features (F = 96)
+# ==============================================================================
+
+COCO_KEYPOINT_NAMES: tuple[str, ...] = (
+    "nose",  # 0
+    "left_eye",  # 1
+    "right_eye",  # 2
+    "left_ear",  # 3
+    "right_ear",  # 4
+    "left_shoulder",  # 5
+    "right_shoulder",  # 6
+    "left_elbow",  # 7
+    "right_elbow",  # 8
+    "left_wrist",  # 9
+    "right_wrist",  # 10
+    "left_hip",  # 11
+    "right_hip",  # 12
+    "left_knee",  # 13
+    "right_knee",  # 14
+    "left_ankle",  # 15
+    "right_ankle",  # 16
+)
+NUM_KEYPOINTS: int = len(COCO_KEYPOINT_NAMES)
+
+# Arestas anatômicas para renderização do esqueleto no vídeo (P1 / app.py)
+COCO_SKELETON_EDGES: tuple[tuple[int, int], ...] = (
+    (0, 1),
+    (0, 2),
+    (1, 3),
+    (2, 4),
+    (5, 6),
+    (5, 7),
+    (7, 9),
+    (6, 8),
+    (8, 10),
+    (5, 11),
+    (6, 12),
+    (11, 12),
+    (11, 13),
+    (13, 15),
+    (12, 14),
+    (14, 16),
+)
+
+# Pares simétricos (esquerda <-> direita) para espelhamento anatômico (Data Augmentation P3)
+COCO_LEFT_RIGHT_PAIRS: tuple[tuple[int, int], ...] = (
+    (1, 2),  # eyes
+    (3, 4),  # ears
+    (5, 6),  # shoulders
+    (7, 8),  # elbows
+    (9, 10),  # wrists
+    (11, 12),  # hips
+    (13, 14),  # knees
+    (15, 16),  # ankles
+)
+
+# Mapeamento dos 33 landmarks do MediaPipe Pose para os 17 keypoints COCO
+MEDIAPIPE_TO_COCO17_INDICES: tuple[int, ...] = (
+    0,  # nose
+    2,  # left_eye
+    5,  # right_eye
+    7,  # left_ear
+    8,  # right_ear
+    11,  # left_shoulder
+    12,  # right_shoulder
+    13,  # left_elbow
+    14,  # right_elbow
+    15,  # left_wrist
+    16,  # right_wrist
+    23,  # left_hip
+    24,  # right_hip
+    25,  # left_knee
+    26,  # right_knee
+    27,  # left_ankle
+    28,  # right_ankle
+)
+
+# Triplas (A, Vértice B, C) dos 8 ângulos articulares principais
+JOINT_ANGLE_SPECS: tuple[tuple[str, int, int, int], ...] = (
+    ("angle_left_knee", 11, 13, 15),
+    ("angle_right_knee", 12, 14, 16),
+    ("angle_left_hip", 5, 11, 13),
+    ("angle_right_hip", 6, 12, 14),
+    ("angle_left_elbow", 5, 7, 9),
+    ("angle_right_elbow", 6, 8, 10),
+    ("angle_left_shoulder", 11, 5, 7),
+    ("angle_right_shoulder", 12, 6, 8),
+)
+
+POSTURE_FEATURE_NAMES: tuple[str, ...] = (
+    "posture_trunk_lean_norm",
+    "posture_hip_line_sag_norm",
+    "posture_bilateral_asymmetry",
+)
+
+
+def _build_feature_names() -> tuple[str, ...]:
+    names: list[str] = []
+    for kp in COCO_KEYPOINT_NAMES:
+        names.extend((f"{kp}_norm_x", f"{kp}_norm_y"))
+    for kp in COCO_KEYPOINT_NAMES:
+        names.append(f"{kp}_conf")
+    for kp in COCO_KEYPOINT_NAMES:
+        names.extend((f"{kp}_vel_x", f"{kp}_vel_y"))
+    for angle_name, _, _, _ in JOINT_ANGLE_SPECS:
+        names.append(angle_name)
+    names.extend(POSTURE_FEATURE_NAMES)
+    return tuple(names)
+
+
+def _build_flip_feature_permutation() -> tuple[int, ...]:
+    """Gera permutação exata das 96 features ao espelhar esquerda <-> direita (`flip_idx` para P3)."""
+    perm = list(range(96))
+    for left_kp, right_kp in COCO_LEFT_RIGHT_PAIRS:
+        # 1. Coordenadas normalizadas (x, y) em [0..33]
+        perm[2 * left_kp], perm[2 * right_kp] = perm[2 * right_kp], perm[2 * left_kp]
+        perm[2 * left_kp + 1], perm[2 * right_kp + 1] = (
+            perm[2 * right_kp + 1],
+            perm[2 * left_kp + 1],
+        )
+        # 2. Confianças em [34..50]
+        c_offset = 34
+        perm[c_offset + left_kp], perm[c_offset + right_kp] = (
+            perm[c_offset + right_kp],
+            perm[c_offset + left_kp],
+        )
+        # 3. Velocidades (dx, dy) em [51..84]
+        v_offset = 51
+        perm[v_offset + 2 * left_kp], perm[v_offset + 2 * right_kp] = (
+            perm[v_offset + 2 * right_kp],
+            perm[v_offset + 2 * left_kp],
+        )
+        perm[v_offset + 2 * left_kp + 1], perm[v_offset + 2 * right_kp + 1] = (
+            perm[v_offset + 2 * right_kp + 1],
+            perm[v_offset + 2 * left_kp + 1],
+        )
+    # 4. Ângulos bilaterais em [85..92]: pares consecutivos (left, right)
+    a_offset = 85
+    for pair_idx in range(4):
+        l_idx = a_offset + 2 * pair_idx
+        r_idx = l_idx + 1
+        perm[l_idx], perm[r_idx] = perm[r_idx], perm[l_idx]
+    return tuple(perm)
+
+
+FEATURE_NAMES: tuple[str, ...] = _build_feature_names()
+DEFAULT_SEQ_LEN: int = 32
+NUM_FEATURES: int = len(FEATURE_NAMES)  # 96 features por frame
+FLIP_FEATURE_INDICES: tuple[int, ...] = _build_flip_feature_permutation()
+X_COORD_FEATURE_INDICES: tuple[int, ...] = tuple(2 * k for k in range(NUM_KEYPOINTS)) + tuple(
+    51 + 2 * k for k in range(NUM_KEYPOINTS)
+)
+
+# ==============================================================================
+# 3. Privacidade por Design (LGPD — compatível com mascaramento PII do Sentinela)
+# ==============================================================================
+
+
+def anonymize_subject_id(raw_identifier: str, salt: str = "biopose-lgpd-imd1114") -> str:
+    """Converte identificadores de vídeo/sujeito em hash irreversível HMAC-SHA256 (LGPD)."""
+    cleaned = raw_identifier.strip().lower()
+    if not cleaned:
+        raise ValueError("Identificador bruto para anonimização não pode ser vazio.")
+    digest = hmac.new(
+        salt.encode("utf-8"),
+        cleaned.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()[:16]
+    return f"subj_{digest}"
+
+
+def infer_subject_key_from_path(video_path: Path) -> str:
+    """Extrai o prefixo de sujeito/sessão do nome do arquivo para evitar vazamento entre clipes.
+
+     Convenção suportada:
+    - `aluno01_rep1.mp4` ou `subj02-take3.mp4` -> agrupa por `aluno01` / `subj02`
+    - Se não houver sufixo de take/rep/clip, agrupa pelo stem inteiro do vídeo (`video_path.stem`).
+    """
+    stem = video_path.stem.strip().lower()
+    match = re.match(r"^([a-z0-9]+(?:_[a-z0-9]+)?)[_-](?:rep|take|clip|seg|win)\d*.*$", stem)
+    if match:
+        return match.group(1)
+    return stem
+
+
+# ==============================================================================
+# 4. Backends de Extração de Keypoints em Memória (YOLO11n-pose & MediaPipe)
+# ==============================================================================
+
+
+class PoseFrameBackend(Protocol):
+    """Protocolo para extratores de pose que operam estritamente em memória RAM."""
+
+    def extract_frame_keypoints(self, frame_bgr: np.ndarray) -> np.ndarray:
+        """Recebe um frame BGR `uint8` e retorna array `(17, 3)` `float32` `(x, y, conf)`."""
+
+
+class YoloPoseBackend:
+    """Extrator `YOLO-pose` (17 keypoints COCO) com seleção da pessoa principal e FP16 opcional."""
+
+    def __init__(
+        self,
+        weights_path: str = "yolo11n-pose.pt",
+        device: str | None = None,
+        conf_threshold: float = 0.25,
+    ) -> None:
+        self.weights_path = weights_path
+        self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+        self.conf_threshold = conf_threshold
+        self._model: Any | None = None
+
+    def _ensure_loaded(self) -> Any:
+        if self._model is None:
+            from ultralytics import YOLO
+
+            self._model = YOLO(self.weights_path)
+        return self._model
+
+    def extract_frame_keypoints(self, frame_bgr: np.ndarray) -> np.ndarray:
+        model = self._ensure_loaded()
+        use_half = self.device.startswith("cuda")
+        results = model.predict(
+            source=frame_bgr,
+            device=self.device,
+            half=use_half,
+            conf=self.conf_threshold,
+            verbose=False,
+            save=False,
+        )
+        if not results or results[0].keypoints is None or len(results[0].keypoints) == 0:
+            return np.zeros((NUM_KEYPOINTS, 3), dtype=np.float32)
+
+        kps_obj = results[0].keypoints
+        xy = kps_obj.xy.detach().cpu().numpy()  # (num_persons, 17, 2)
+        if xy.shape[0] == 0 or xy.shape[1] != NUM_KEYPOINTS:
+            return np.zeros((NUM_KEYPOINTS, 3), dtype=np.float32)
+
+        if kps_obj.conf is not None:
+            conf = kps_obj.conf.detach().cpu().numpy()  # (num_persons, 17)
+        else:
+            conf = np.ones((xy.shape[0], NUM_KEYPOINTS), dtype=np.float32)
+
+        # Seleciona a pessoa em primeiro plano (maior área aproximada * confiança média)
+        person_idx = 0
+        if xy.shape[0] > 1 and results[0].boxes is not None and len(results[0].boxes) == xy.shape[0]:
+            boxes_xyxy = results[0].boxes.xyxy.detach().cpu().numpy()
+            areas = np.maximum(boxes_xyxy[:, 2] - boxes_xyxy[:, 0], 1.0) * np.maximum(
+                boxes_xyxy[:, 3] - boxes_xyxy[:, 1],
+                1.0,
+            )
+            scores = areas * np.mean(conf, axis=1)
+            person_idx = int(np.argmax(scores))
+
+        person_kp = np.concatenate(
+            [xy[person_idx], conf[person_idx, :, None]],
+            axis=-1,
+        ).astype(np.float32)
+        return person_kp
+
+
+class MediaPipePoseBackend:
+    """Extrator alternativo via `MediaPipe Pose` convertido para o contrato COCO-17."""
+
+    def __init__(self, min_detection_confidence: float = 0.5) -> None:
+        self.min_detection_confidence = min_detection_confidence
+        self._pose: Any | None = None
+
+    def _ensure_loaded(self) -> Any:
+        if self._pose is None:
+            import mediapipe as mp
+
+            self._pose = mp.solutions.pose.Pose(
+                static_image_mode=False,
+                model_complexity=1,
+                min_detection_confidence=self.min_detection_confidence,
+                min_tracking_confidence=0.5,
+            )
+        return self._pose
+
+    def extract_frame_keypoints(self, frame_bgr: np.ndarray) -> np.ndarray:
+        pose = self._ensure_loaded()
+        h, w = frame_bgr.shape[:2]
+        frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+        result = pose.process(frame_rgb)
+        del frame_rgb
+        if result.pose_landmarks is None:
+            return np.zeros((NUM_KEYPOINTS, 3), dtype=np.float32)
+
+        landmarks = result.pose_landmarks.landmark
+        coco_kp = np.zeros((NUM_KEYPOINTS, 3), dtype=np.float32)
+        for coco_idx, mp_idx in enumerate(MEDIAPIPE_TO_COCO17_INDICES):
+            lm = landmarks[mp_idx]
+            coco_kp[coco_idx, 0] = float(lm.x * w)
+            coco_kp[coco_idx, 1] = float(lm.y * h)
+            coco_kp[coco_idx, 2] = float(getattr(lm, "visibility", 1.0))
+        return coco_kp
+
+
+def create_pose_backend(
+    backend: Literal["yolo", "mediapipe"] = "yolo",
+    yolo_weights: str = "yolo11n-pose.pt",
+    device: str | None = None,
+) -> PoseFrameBackend:
+    """Fábrica unificada do extrator de pose."""
+    if backend == "yolo":
+        return YoloPoseBackend(weights_path=yolo_weights, device=device)
+    if backend == "mediapipe":
+        return MediaPipePoseBackend()
+    raise ValueError(f"Backend de pose não suportado: {backend!r}")
+
+
+# ==============================================================================
+# 5. Normalização Espacial Invariante e Engenharia de Features Cinemáticas
+# ==============================================================================
+
+
+def interpolate_low_confidence_keypoints(
+    raw_keypoints: np.ndarray,
+    min_conf: float = 0.25,
+) -> np.ndarray:
+    """Interpola temporalmente coordenadas `(x, y)` em frames com oclusão (`conf < min_conf`)."""
+    if raw_keypoints.ndim != 3 or raw_keypoints.shape[1:] != (NUM_KEYPOINTS, 3):
+        raise ValueError(
+            f"Esperado array (L, {NUM_KEYPOINTS}, 3), recebido {raw_keypoints.shape}."
+        )
+
+    cleaned = raw_keypoints.astype(np.float32, copy=True)
+    num_frames = cleaned.shape[0]
+    if num_frames <= 1:
+        return cleaned
+
+    t_idx = np.arange(num_frames, dtype=np.float32)
+    for k in range(NUM_KEYPOINTS):
+        valid = (cleaned[:, k, 2] >= min_conf) & (
+            (np.abs(cleaned[:, k, 0]) + np.abs(cleaned[:, k, 1])) > 1e-3
+        )
+        valid_count = int(np.sum(valid))
+        if 0 < valid_count < num_frames:
+            for coord in (0, 1):
+                cleaned[:, k, coord] = np.interp(
+                    t_idx,
+                    t_idx[valid],
+                    cleaned[valid, k, coord],
+                )
+    return cleaned
+
+
+def compute_joint_angle_normalized(
+    a: np.ndarray,
+    b: np.ndarray,
+    c: np.ndarray,
+    eps: float = 1e-6,
+) -> np.ndarray:
+    """Calcula o ângulo ABC via `arccos` normalizado em `[0, 1]` (`theta / pi`).
+
+    Aceita arrays vetorizados `[L, 2]` para `a`, `b`, `c` e retorna `[L]`.
+    """
+    ba = a - b
+    bc = c - b
+    norm_ba = np.linalg.norm(ba, axis=-1)
+    norm_bc = np.linalg.norm(bc, axis=-1)
+    denom = np.maximum(norm_ba * norm_bc, eps)
+    cos_angle = np.sum(ba * bc, axis=-1) / denom
+    cos_angle = np.clip(cos_angle, -1.0, 1.0)
+    return (np.arccos(cos_angle) / np.pi).astype(np.float32)
+
+
+def normalize_and_engineer_features(
+    raw_keypoints: np.ndarray,
+    min_conf: float = 0.25,
+    coord_clip: float = 5.0,
+) -> np.ndarray:
+    """Converte sequência `(L, 17, 3)` em matriz de features invariantes `(L, 96)` `float32`.
+
+    Etapas (PROPOSTA_1.md Seção 2.3):
+    1. Interpolação temporal leve para frames ocluídos;
+    2. Translação: origem no centro do quadril `0.5 * (left_hip + right_hip)`;
+    3. Escala: divisão pelo comprimento do tronco `||shoulder_mid - hip_center||`;
+    4. Velocidades temporais `(dx, dy)` entre frames consecutivos;
+    5. 8 ângulos articulares normalizados (`arccos / pi`) + 3 indicadores posturais anti-roubo.
+    """
+    kp = interpolate_low_confidence_keypoints(raw_keypoints, min_conf=min_conf)
+    num_frames = kp.shape[0]
+    if num_frames == 0:
+        return np.zeros((0, NUM_FEATURES), dtype=np.float32)
+
+    xy = kp[:, :, :2]  # (L, 17, 2)
+    conf = np.clip(kp[:, :, 2], 0.0, 1.0)  # (L, 17)
+
+    hip_center = 0.5 * (xy[:, 11, :] + xy[:, 12, :])  # (L, 2)
+    shoulder_center = 0.5 * (xy[:, 5, :] + xy[:, 6, :])  # (L, 2)
+    ankle_center = 0.5 * (xy[:, 15, :] + xy[:, 16, :])  # (L, 2)
+
+    centered_xy = xy - hip_center[:, None, :]  # (L, 17, 2)
+    torso_vec = shoulder_center - hip_center  # (L, 2)
+    torso_len = np.linalg.norm(torso_vec, axis=-1)  # (L,)
+
+    # Fallback robusto caso o tronco esteja muito curto/ocluído em frames isolados
+    valid_torso = torso_len[torso_len > 1e-2]
+    fallback_scale = float(np.median(valid_torso)) if valid_torso.size > 0 else 1.0
+    fallback_scale = max(fallback_scale, 1e-2)
+    safe_scale = np.where(torso_len > 1e-2, torso_len, fallback_scale).astype(np.float32)
+
+    norm_xy = np.clip(
+        centered_xy / safe_scale[:, None, None],
+        -coord_clip,
+        coord_clip,
+    ).astype(np.float32)
+
+    # Velocidade frame a frame no espaço invariante
+    vel_xy = np.zeros_like(norm_xy)
+    if num_frames > 1:
+        vel_xy[1:] = norm_xy[1:] - norm_xy[:-1]
+
+    # 8 ângulos articulares normalizados em [0, 1]
+    angles_list: list[np.ndarray] = []
+    for _, idx_a, idx_b, idx_c in JOINT_ANGLE_SPECS:
+        ang = compute_joint_angle_normalized(
+            norm_xy[:, idx_a, :],
+            norm_xy[:, idx_b, :],
+            norm_xy[:, idx_c, :],
+        )
+        angles_list.append(ang)
+    angles_mat = np.stack(angles_list, axis=-1)  # (L, 8)
+
+    # Indicador 1: Inclinação do tronco em relação à vertical da imagem (0, -1)
+    vertical_up = np.broadcast_to(
+        np.array([0.0, -1.0], dtype=np.float32),
+        (num_frames, 2),
+    )
+    norm_shoulder_mid = 0.5 * (norm_xy[:, 5, :] + norm_xy[:, 6, :])
+    norm_hip_mid = np.zeros((num_frames, 2), dtype=np.float32)
+    trunk_lean_norm = compute_joint_angle_normalized(
+        norm_shoulder_mid,
+        norm_hip_mid,
+        vertical_up,
+    )
+
+    # Indicador 2: Desalinhamento de quadril na linha ombro-tornozelo (crítico para flexão/prancha)
+    norm_ankle_mid = 0.5 * (norm_xy[:, 15, :] + norm_xy[:, 16, :])
+    body_axis = norm_ankle_mid - norm_shoulder_mid
+    body_axis_len = np.maximum(np.linalg.norm(body_axis, axis=-1), 1e-4)
+    # Distância perpendicular com sinal (2D cross product) entre hip_mid (0,0) e segmento ombro-tornozelo
+    cross_2d = (
+        norm_shoulder_mid[:, 0] * norm_ankle_mid[:, 1]
+        - norm_shoulder_mid[:, 1] * norm_ankle_mid[:, 0]
+    )
+    hip_line_sag_norm = np.clip(cross_2d / body_axis_len, -2.0, 2.0).astype(np.float32)
+
+    # Indicador 3: Assimetria bilateral articular média
+    left_angles = angles_mat[:, 0::2]
+    right_angles = angles_mat[:, 1::2]
+    bilateral_asymmetry = np.mean(np.abs(left_angles - right_angles), axis=-1).astype(np.float32)
+
+    posture_mat = np.stack(
+        [trunk_lean_norm, hip_line_sag_norm, bilateral_asymmetry],
+        axis=-1,
+    )  # (L, 3)
+
+    features = np.concatenate(
+        [
+            norm_xy.reshape(num_frames, NUM_KEYPOINTS * 2),  # 34
+            conf.astype(np.float32),  # 17
+            vel_xy.reshape(num_frames, NUM_KEYPOINTS * 2),  # 34
+            angles_mat,  # 8
+            posture_mat,  # 3
+        ],
+        axis=-1,
+    ).astype(np.float32)
+    return features
+
+
+# ==============================================================================
+# 6. Reamostragem Temporal, Janelamento e Extração Privada de Vídeo
+# ==============================================================================
+
+
+def resample_sequence(sequence: np.ndarray, target_len: int = DEFAULT_SEQ_LEN) -> np.ndarray:
+    """Reamostra sequência temporal `[L, F]` para comprimento fixo `[target_len, F]`."""
+    if target_len <= 0:
+        raise ValueError("target_len deve ser positivo.")
+    if sequence.ndim != 2:
+        raise ValueError(f"Esperado array 2D (L, F), recebido {sequence.shape}.")
+
+    src_len, num_feat = sequence.shape
+    if src_len == 0:
+        return np.zeros((target_len, num_feat), dtype=np.float32)
+    if src_len == target_len:
+        return sequence.astype(np.float32, copy=True)
+    if src_len == 1:
+        return np.repeat(sequence.astype(np.float32), target_len, axis=0)
+
+    src_t = np.linspace(0.0, 1.0, num=src_len, dtype=np.float32)
+    dst_t = np.linspace(0.0, 1.0, num=target_len, dtype=np.float32)
+    resampled = np.empty((target_len, num_feat), dtype=np.float32)
+    for f_idx in range(num_feat):
+        resampled[:, f_idx] = np.interp(dst_t, src_t, sequence[:, f_idx])
+    return resampled
+
+
+def slice_temporal_windows(
+    features: np.ndarray,
+    seq_len: int = DEFAULT_SEQ_LEN,
+    stride: int = 16,
+    min_frames: int = 10,
+) -> np.ndarray:
+    """Corta ou reamostra uma série `[L, F]` em janelas `[W, seq_len, F]`.
+
+    - Se `min_frames <= L < seq_len`, reamostra o clipe curto para `1` janela `[1, seq_len, F]`.
+    - Se `L >= seq_len`, gera janelas deslizantes com passo `stride` (incluindo a cauda final se
+      sobrar >= metade do `stride`).
+    """
+    if features.ndim != 2:
+        raise ValueError(f"Esperado array (L, F), recebido {features.shape}.")
+    num_frames, num_feat = features.shape
+    if num_frames < min_frames:
+        return np.zeros((0, seq_len, num_feat), dtype=np.float32)
+    if num_frames < seq_len:
+        return resample_sequence(features, target_len=seq_len)[None, :, :]
+
+    starts = list(range(0, num_frames - seq_len + 1, max(1, stride)))
+    last_start = num_frames - seq_len
+    if starts[-1] != last_start and (last_start - starts[-1]) >= max(1, stride // 2):
+        starts.append(last_start)
+
+    windows = np.stack([features[s : s + seq_len] for s in starts], axis=0).astype(np.float32)
+    return windows
+
+
+def extract_video_keypoints_privately(
+    video_path: str | Path,
+    pose_backend: PoseFrameBackend,
+    sample_every_n_frames: int = 1,
+    max_frames: int | None = None,
+) -> np.ndarray:
+    """Lê um vídeo, extrai keypoints `(L, 17, 3)` em RAM e descarta imediatamente cada frame (LGPD)."""
+    path = Path(video_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"Arquivo de vídeo não encontrado: {path}")
+
+    cap = cv2.VideoCapture(str(path))
+    if not cap.isOpened():
+        raise RuntimeError(f"Não foi possível abrir o vídeo: {path}")
+
+    keypoints_seq: list[np.ndarray] = []
+    frame_idx = 0
+    step = max(1, sample_every_n_frames)
+    try:
+        while True:
+            ok, frame_bgr = cap.read()
+            if not ok or frame_bgr is None:
+                break
+            if frame_idx % step == 0:
+                kp = pose_backend.extract_frame_keypoints(frame_bgr)
+                keypoints_seq.append(kp)
+            # Descarte explícito do frame bruto em memória (Privacidade por Design)
+            del frame_bgr
+            frame_idx += 1
+            if max_frames is not None and len(keypoints_seq) >= max_frames:
+                break
+    finally:
+        cap.release()
+
+    if not keypoints_seq:
+        return np.zeros((0, NUM_KEYPOINTS, 3), dtype=np.float32)
+    return np.stack(keypoints_seq, axis=0).astype(np.float32)
+
+
+def flip_pose_window_anatomically(window_or_batch: torch.Tensor) -> torch.Tensor:
+    """Utilitário pronto para o Data Augmentation temporal (P3): espelha X e troca esq <-> dir."""
+    flipped = window_or_batch[..., list(FLIP_FEATURE_INDICES)].clone()
+    flipped[..., list(X_COORD_FEATURE_INDICES)] *= -1.0
+    return flipped
+
+
+# ==============================================================================
+# 7. Split Sem Vazamento por Vídeo/Sujeito e Construção do Dataset `.pt`
+# ==============================================================================
+
+
+@dataclass(frozen=True)
+class DatasetSplitIndices:
+    """Índices disjuntos por grupo (`subject_or_video_id`) para Treino, Validação e Teste."""
+
+    train_idx: list[int]
+    val_idx: list[int]
+    test_idx: list[int]
+
+
+def group_stratified_split(
+    y: Sequence[int] | np.ndarray,
+    subject_or_video_ids: Sequence[str],
+    val_ratio: float = 0.15,
+    test_ratio: float = 0.15,
+    seed: int = 42,
+) -> DatasetSplitIndices:
+    """Divide amostras em Treino/Val/Teste por `subject_or_video_id` inteiro (Zero Data Leakage).
+
+    Cada grupo (`subject_or_video_id`) é alocado integralmente a um único split, priorizando
+    cobertura balanceada das classes em `test` e `val` sem jamais misturar janelas do mesmo vídeo.
+    """
+    labels = np.asarray(y, dtype=np.int64)
+    if len(labels) != len(subject_or_video_ids):
+        raise ValueError("y e subject_or_video_ids devem ter o mesmo comprimento.")
+    if len(labels) == 0:
+        return DatasetSplitIndices(train_idx=[], val_idx=[], test_idx=[])
+
+    rng = np.random.default_rng(seed)
+    group_to_indices: dict[str, list[int]] = {}
+    for idx, gid in enumerate(subject_or_video_ids):
+        group_to_indices.setdefault(gid, []).append(idx)
+
+    # Agrupa os grupos pela classe majoritária do vídeo para estratificar por classe
+    class_to_groups: dict[int, list[str]] = {}
+    for gid, idxs in group_to_indices.items():
+        majority_cls = int(np.bincount(labels[idxs]).argmax())
+        class_to_groups.setdefault(majority_cls, []).append(gid)
+
+    train_groups: set[str] = set()
+    val_groups: set[str] = set()
+    test_groups: set[str] = set()
+
+    for _, groups in sorted(class_to_groups.items()):
+        shuffled = list(groups)
+        rng.shuffle(shuffled)
+        n_g = len(shuffled)
+        if n_g == 1:
+            train_groups.update(shuffled)
+            continue
+        if n_g == 2:
+            train_groups.add(shuffled[0])
+            test_groups.add(shuffled[1])
+            continue
+
+        n_test = max(1, int(round(n_g * test_ratio)))
+        n_val = max(1, int(round(n_g * val_ratio)))
+        while n_test + n_val >= n_g:
+            if n_val > 1:
+                n_val -= 1
+            elif n_test > 1:
+                n_test -= 1
+            else:
+                break
+
+        test_groups.update(shuffled[:n_test])
+        val_groups.update(shuffled[n_test : n_test + n_val])
+        train_groups.update(shuffled[n_test + n_val :])
+
+    train_idx = sorted(i for g in train_groups for i in group_to_indices[g])
+    val_idx = sorted(i for g in val_groups for i in group_to_indices[g])
+    test_idx = sorted(i for g in test_groups for i in group_to_indices[g])
+    return DatasetSplitIndices(train_idx=train_idx, val_idx=val_idx, test_idx=test_idx)
+
+
+def build_dataset_from_directory(
+    raw_dir: str | Path,
+    pose_backend: PoseFrameBackend,
+    seq_len: int = DEFAULT_SEQ_LEN,
+    stride: int = 16,
+    min_conf: float = 0.25,
+    anonymize_salt: str = "biopose-lgpd-imd1114",
+    val_ratio: float = 0.15,
+    test_ratio: float = 0.15,
+    seed: int = 42,
+    video_extensions: tuple[str, ...] = (".mp4", ".avi", ".mov", ".mkv", ".webm"),
+) -> dict[str, Any]:
+    """Processa `data/raw/<classe>/*` em `biopose_dataset.pt` sem persistir nenhuma imagem.
+
+    Retorna o dicionário canônico do contrato de `DIVISAO_TAREFAS_1.md`:
+    - `X`: `torch.FloatTensor [N, T, F]`
+    - `y`: `torch.LongTensor [N]`
+    - `subject_or_video_id`: `list[str]` (anonimizado via HMAC-SHA256)
+    - `splits`: `{"train": list[int], "val": list[int], "test": list[int]}`
+    - `class_names`, `feature_names`, `flip_feature_indices`, `config`
+    """
+    root = Path(raw_dir)
+    all_windows: list[np.ndarray] = []
+    all_labels: list[int] = []
+    all_group_ids: list[str] = []
+
+    for folder_name, class_idx in sorted(LABEL_TO_IDX.items(), key=lambda kv: kv[0]):
+        class_dir = root / folder_name
+        if not class_dir.is_dir():
+            continue
+
+        video_files = sorted(
+            p
+            for p in class_dir.iterdir()
+            if p.is_file() and p.suffix.lower() in video_extensions
+        )
+        for video_path in video_files:
+            raw_kp = extract_video_keypoints_privately(video_path, pose_backend=pose_backend)
+            if raw_kp.shape[0] == 0:
+                continue
+            feats = normalize_and_engineer_features(raw_kp, min_conf=min_conf)
+            windows = slice_temporal_windows(feats, seq_len=seq_len, stride=stride)
+            if windows.shape[0] == 0:
+                continue
+
+            subject_key = f"{CLASS_NAMES[class_idx]}::{infer_subject_key_from_path(video_path)}"
+            anon_id = anonymize_subject_id(subject_key, salt=anonymize_salt)
+            all_windows.append(windows)
+            all_labels.extend([class_idx] * windows.shape[0])
+            all_group_ids.extend([anon_id] * windows.shape[0])
+
+    if all_windows:
+        x_np = np.concatenate(all_windows, axis=0).astype(np.float32)
+        y_np = np.asarray(all_labels, dtype=np.int64)
+    else:
+        x_np = np.zeros((0, seq_len, NUM_FEATURES), dtype=np.float32)
+        y_np = np.zeros((0,), dtype=np.int64)
+
+    splits = group_stratified_split(
+        y=y_np,
+        subject_or_video_ids=all_group_ids,
+        val_ratio=val_ratio,
+        test_ratio=test_ratio,
+        seed=seed,
+    )
+
+    return {
+        "X": torch.from_numpy(x_np),
+        "y": torch.from_numpy(y_np),
+        "subject_or_video_id": all_group_ids,
+        "splits": {
+            "train": splits.train_idx,
+            "val": splits.val_idx,
+            "test": splits.test_idx,
+        },
+        "class_names": list(CLASS_NAMES),
+        "feature_names": list(FEATURE_NAMES),
+        "flip_feature_indices": list(FLIP_FEATURE_INDICES),
+        "x_coord_feature_indices": list(X_COORD_FEATURE_INDICES),
+        "config": {
+            "seq_len": seq_len,
+            "num_features": NUM_FEATURES,
+            "num_classes": NUM_CLASSES,
+            "stride": stride,
+            "min_conf": min_conf,
+            "seed": seed,
+            "privacy_raw_frames_persisted": False,
+        },
+    }
+
+
+def save_processed_dataset(payload: dict[str, Any], output_path: str | Path) -> Path:
+    """Salva o dataset processado `.pt` criando diretórios pais automaticamente."""
+    dst = Path(output_path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(payload, dst)
+    return dst
+
+
+def load_processed_dataset(dataset_path: str | Path) -> dict[str, Any]:
+    """Carrega `biopose_dataset.pt` validando o contrato `[N, T, F]` e `y [N]`."""
+    src = Path(dataset_path)
+    if not src.is_file():
+        raise FileNotFoundError(f"Dataset processado não encontrado em: {src}")
+    payload: dict[str, Any] = torch.load(src, map_location="cpu", weights_only=False)
+    if "X" not in payload or "y" not in payload:
+        raise ValueError("Arquivo .pt inválido: chaves obrigatórias 'X' e 'y' ausentes.")
+    return payload
+
+
+class BioPoseWindowDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
+    """`torch.utils.data.Dataset` compatível com os 3 modelos (`MLP`, `BiGRU`, `PoseTransformer`)."""
+
+    def __init__(
+        self,
+        x: torch.Tensor,
+        y: torch.Tensor,
+        indices: Sequence[int] | None = None,
+        transform: Callable[[torch.Tensor], torch.Tensor] | None = None,
+    ) -> None:
+        if x.ndim != 3:
+            raise ValueError(f"Esperado tensor X 3D [N, T, F], recebido {tuple(x.shape)}.")
+        if y.ndim != 1 or x.shape[0] != y.shape[0]:
+            raise ValueError("Incompatibilidade entre X [N, T, F] e y [N].")
+
+        if indices is not None:
+            idx_tensor = torch.as_tensor(list(indices), dtype=torch.long)
+            self.x = x[idx_tensor].float()
+            self.y = y[idx_tensor].long()
+        else:
+            self.x = x.float()
+            self.y = y.long()
+        self.transform = transform
+
+    def __len__(self) -> int:
+        return int(self.x.shape[0])
+
+    def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor]:
+        sample_x = self.x[idx]
+        if self.transform is not None:
+            sample_x = self.transform(sample_x)
+        return sample_x, self.y[idx]
