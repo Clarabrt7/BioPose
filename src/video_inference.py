@@ -1,18 +1,3 @@
-"""Inferência em Vídeo Corrido com Esqueleto Anatômico Colorido (P1 - Matheus).
-
-Função consumida pelo `app.py` (P3 - Daniel) e pelo Worker do Colab:
-1. Extrai keypoints frame a frame em RAM (descartando pixels brutos após o desenho);
-2. Gera janelas deslizantes `[W, T, F]` e roda o modelo campeão (`PoseTransformerEncoder`
-   por padrão, mas aceita qualquer `BasePoseClassifier` registrado);
-3. Suaviza as probabilidades por frame (média das janelas que cobrem cada frame);
-4. Conta repetições via histerese no ângulo articular principal do exercício previsto
-   (contagem auxiliar — o diagnóstico de qualidade vem da rede neural);
-5. Renderiza o esqueleto: VERDE = execução limpa / VERMELHO = compensação detectada.
-
-Modo `skeleton_only=True` renderiza o esqueleto sobre fundo neutro, sem nenhum pixel do aluno
-(Privacidade por Design total para demonstrações públicas).
-"""
-
 from __future__ import annotations
 
 import tempfile
@@ -36,10 +21,6 @@ from src.pose_extractor import (
     create_pose_backend,
     normalize_and_engineer_features,
 )
-
-# ==============================================================================
-# Metadados de exercício, contagem e feedback biomecânico
-# ==============================================================================
 
 COLOR_CLEAN_BGR: tuple[int, int, int] = (60, 200, 60)
 COLOR_ERROR_BGR: tuple[int, int, int] = (40, 40, 230)
@@ -89,11 +70,6 @@ def is_error_class(class_name: str) -> bool:
     return class_name.endswith("_erro")
 
 
-# ==============================================================================
-# Estruturas de resultado
-# ==============================================================================
-
-
 @dataclass
 class RepetitionEvent:
     """Uma repetição detectada pela histerese articular e classificada pela rede."""
@@ -140,10 +116,6 @@ class VideoInferenceResult:
             "annotated_video_path": self.annotated_video_path,
         }
 
-
-# ==============================================================================
-# Núcleo de inferência
-# ==============================================================================
 
 
 def _window_starts(num_frames: int, seq_len: int, stride: int) -> list[int]:
@@ -419,7 +391,7 @@ class VideoPoseInferencer:
             )
             result.annotated_video_path = str(
                 self._render(path, dst, raw_kp, restricted, reps, fps, width, height,
-                             skeleton_only, progress_callback)
+                            skeleton_only, progress_callback)
             )
         if progress_callback:
             progress_callback(1.0)

@@ -1,18 +1,3 @@
-"""Arquiteturas PyTorch e Contrato Único de Classificação Temporal do BioPose.
-
-Contrato Único (DIVISAO_TAREFAS_1.md — Seção 2.2):
-- Entrada: `x` com shape `[batch_size, T, F]` (`float32`)
-- Saída:   `logits` com shape `[batch_size, num_classes]` (`num_classes = 6`)
-
-Divisão de responsabilidades neste módulo:
-- P1 (Matheus): Contrato base `BasePoseClassifier`, fábrica/carregamento de checkpoints e
-  implementação completa do Modelo 3 (`PoseTransformerEncoder` com projeção linear,
-  positional embedding aprendido, self-attention multi-cabeça com mapas de atenção
-  inspecionáveis e mean pooling temporal mascarado).
-- P2 (Maria Clara): Implementação de `TemporalStatsMLP` (Modelo 1 — Baseline) e
-  `BiGRUClassifier` (Modelo 2 — Recorrente), registrando-os em `MODEL_REGISTRY`.
-"""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -121,17 +106,6 @@ class _PreNormTransformerBlock(nn.Module):
 
 
 class PoseTransformerEncoder(BasePoseClassifier):
-    """Modelo 3 (P1 - Matheus): Transformer Encoder Temporal para Sequências de Pose.
-
-    Arquitetura (PROPOSTA_1.md — Seção 4 & DIVISAO_TAREFAS_1.md — Seção 3):
-    1. Projeção linear frame a frame `R^F -> R^{d_model}` + LayerNorm + Dropout;
-    2. Soma com *Positional Embedding* aprendido `[1, max_seq_len, d_model]` (com interpolação
-       automática caso a janela `T` exceda `max_seq_len`);
-    3. Pilha de `num_layers` blocos Transformer Encoder Pre-LN (*Multi-Head Self-Attention*
-       entre todos os instantes da fase excêntrica e concêntrica da repetição);
-    4. *Mean Pooling* temporal mascarado (ignorando eventuais frames de padding/vazios);
-    5. Cabeça MLP com GELU + Dropout -> `logits [batch_size, 6]`.
-    """
 
     model_family: str = "pose_transformer"
 
@@ -288,13 +262,8 @@ class PoseTransformerEncoder(BasePoseClassifier):
         }
 
 
-# ==============================================================================
-# Registro extensível de arquiteturas (P2 adiciona "baseline_mlp" e "bigru" aqui)
-# ==============================================================================
-
 MODEL_REGISTRY: dict[str, type[BasePoseClassifier]] = {
     "pose_transformer": PoseTransformerEncoder,
-    # TODO(P2 - Maria Clara): Registrar TemporalStatsMLP ("baseline_mlp") e BiGRUClassifier ("bigru")
 }
 
 

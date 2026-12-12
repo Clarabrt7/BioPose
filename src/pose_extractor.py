@@ -1,17 +1,3 @@
-"""Extração de Pose, Privacidade por Design (LGPD) e Pipeline de Dataset Sem Vazamento (P1).
-
-Responsável P1 (Matheus):
-- Extração frame a frame em memória RAM (`YOLO11n-pose` 17 keypoints COCO ou `MediaPipe Pose`
-  mapeado para COCO-17), descartando imediatamente os pixels brutos (zero persistência de imagem);
-- Normalização espacial invariante à translação (origem no centro do quadril) e à escala/distância
-  da câmera (divisão pelo comprimento do tronco);
-- Extração de features cinemáticas (coordenadas normalizadas, confianças, velocidades temporais,
-  8 ângulos articulares via arccos e 3 indicadores biomecânicos anti-roubo -> F = 96);
-- Janelamento/reamostragem temporal (T = 32 frames) e construção do dataset unificado
-  `data/processed/biopose_dataset.pt` com split Treino/Validação/Teste agrupado por
-  `subject_or_video_id` (zero vazamento de frames vizinhos entre splits).
-"""
-
 from __future__ import annotations
 
 import hashlib
@@ -26,10 +12,6 @@ import cv2
 import numpy as np
 import torch
 from torch.utils.data import Dataset
-
-# ==============================================================================
-# 1. Contrato Único de Classes (C = 6) — Alinhado entre P1, P2 e P3
-# ==============================================================================
 
 CLASS_NAMES: tuple[str, ...] = (
     "squat_correto",
@@ -48,10 +30,6 @@ LABEL_TO_IDX: dict[str, int] = {
     "press_correto": 4,
     "press_erro": 5,
 }
-
-# ==============================================================================
-# 2. Topologia Anatômica COCO-17 e Metadados de Features (F = 96)
-# ==============================================================================
 
 COCO_KEYPOINT_NAMES: tuple[str, ...] = (
     "nose",  # 0
@@ -361,11 +339,6 @@ def create_pose_backend(
     raise ValueError(f"Backend de pose não suportado: {backend!r}")
 
 
-# ==============================================================================
-# 5. Normalização Espacial Invariante e Engenharia de Features Cinemáticas
-# ==============================================================================
-
-
 def interpolate_low_confidence_keypoints(
     raw_keypoints: np.ndarray,
     min_conf: float = 0.25,
@@ -422,15 +395,7 @@ def normalize_and_engineer_features(
     min_conf: float = 0.25,
     coord_clip: float = 5.0,
 ) -> np.ndarray:
-    """Converte sequência `(L, 17, 3)` em matriz de features invariantes `(L, 96)` `float32`.
-
-    Etapas (PROPOSTA_1.md Seção 2.3):
-    1. Interpolação temporal leve para frames ocluídos;
-    2. Translação: origem no centro do quadril `0.5 * (left_hip + right_hip)`;
-    3. Escala: divisão pelo comprimento do tronco `||shoulder_mid - hip_center||`;
-    4. Velocidades temporais `(dx, dy)` entre frames consecutivos;
-    5. 8 ângulos articulares normalizados (`arccos / pi`) + 3 indicadores posturais anti-roubo.
-    """
+    
     kp = interpolate_low_confidence_keypoints(raw_keypoints, min_conf=min_conf)
     num_frames = kp.shape[0]
     if num_frames == 0:
@@ -520,11 +485,6 @@ def normalize_and_engineer_features(
         axis=-1,
     ).astype(np.float32)
     return features
-
-
-# ==============================================================================
-# 6. Reamostragem Temporal, Janelamento e Extração Privada de Vídeo
-# ==============================================================================
 
 
 def resample_sequence(sequence: np.ndarray, target_len: int = DEFAULT_SEQ_LEN) -> np.ndarray:
@@ -623,11 +583,6 @@ def flip_pose_window_anatomically(window_or_batch: torch.Tensor) -> torch.Tensor
     flipped = window_or_batch[..., list(FLIP_FEATURE_INDICES)].clone()
     flipped[..., list(X_COORD_FEATURE_INDICES)] *= -1.0
     return flipped
-
-
-# ==============================================================================
-# 7. Split Sem Vazamento por Vídeo/Sujeito e Construção do Dataset `.pt`
-# ==============================================================================
 
 
 @dataclass(frozen=True)

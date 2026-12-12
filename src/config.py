@@ -1,12 +1,3 @@
-"""Configuração centralizada do BioPose via variáveis de ambiente (.env).
-
-Reaproveita o padrão arquitetural de configuração tipada (`pydantic-settings`)
-do repositório irmão `Sentinela-Cl-nica`, mantendo portas locais e portas de
-Worker no Google Colab Pro estritamente isoladas para coexistência sem conflito:
-- Sentinela-Cl-nica: Postgres 5432 | API 8000 | Streamlit 8501 | Colab Worker 8010
-- BioPose:           API 8001      | Gradio 7860 / Streamlit 8502 | Colab Worker 8020
-"""
-
 from __future__ import annotations
 
 from pathlib import Path

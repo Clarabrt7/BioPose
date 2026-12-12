@@ -1,10 +1,3 @@
-"""Pipeline de Treinamento e Avaliação do `PoseTransformerEncoder` (P1 - Matheus).
-
-Projetado para rodar de forma idêntica no `BioPose_Notebook.ipynb` e no Worker do
-Google Colab Pro (com AMP FP16 automático em GPU T4, warmup linear + cosine decay,
-gradient clipping e early stopping por Macro-F1 de validação).
-"""
-
 from __future__ import annotations
 
 import math
